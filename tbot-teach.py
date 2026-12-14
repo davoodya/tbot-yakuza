@@ -831,8 +831,8 @@ def _mic_record_worker(stop_event: threading.Event, frames_list: list):
     CHANNELS = 1
     RATE = 44100
 
-    p = pyaudio.PyAudio()
-    stream = p.open(
+    audio_engine = pyaudio.PyAudio()
+    stream = audio_engine.open(
         format=FORMAT,
         channels=CHANNELS,
         rate=RATE,
@@ -847,7 +847,7 @@ def _mic_record_worker(stop_event: threading.Event, frames_list: list):
     finally:
         stream.stop_stream()
         stream.close()
-        p.terminate()
+        audio_engine.terminate()
 
 async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
@@ -859,8 +859,8 @@ async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Check on or off entered front of /mic
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        return await update.message.reply_text("Usage: /mic on | /mic off")
-
+        return await update.message.reply_text("Usage: <code>/mic on</code> | <code>/mic off</code>", parse_mode="HTML")
+    # store on or off in action
     action = context.args[0].lower()
 
     # Start Voice Recording
