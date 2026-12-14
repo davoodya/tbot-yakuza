@@ -37,8 +37,6 @@ from pathlib import Path
 # For Wallpaper(Windows API)
 import ctypes
 from ctypes import wintypes
-# for linux Wallpaper
-import shutil
 
 import platform # for os command and sysinfo
 
@@ -844,7 +842,6 @@ async def webcam_v1(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==================== MICROPHONE ====================
 # /mic on => Start microphone Recording
 # /mic off => Stop microphone Recording
-
 def _mic_record_worker(stop_event: threading.Event, ready_event: threading.Event, error_queue: queue.Queue,
                        filename: Path, max_duration: int, ffmpeg_path, loop, bot, chat_id):
     CHUNK = 1024
@@ -946,7 +943,6 @@ def _mic_record_worker(stop_event: threading.Event, ready_event: threading.Event
 
         # Ensure Main Thread is Notified
         ready_event.set()
-
 
 async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
@@ -1116,6 +1112,7 @@ async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "ready_event": None,
                 "errors": None
             })
+
 
 # =============== Helper Functions for sysinfo & netinfo ================
 def _bytes_to_gb(bytes_val: int) -> float:

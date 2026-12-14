@@ -53,6 +53,7 @@ import cv2
 import threading
 import asyncio
 import queue
+import sys
 
 # for Audio (mic)
 import pyaudio
@@ -91,7 +92,21 @@ MAX_MESSAGE_LENGTH = 4000
 TEMP_FOLDER = Path("temp_files")
 
 # Recording Status
-mic_recording = {"active": False, "thread": None, "frames": [], "file": None, "stop_event": None}
+mic_recording = {
+    "active": False,
+    "thread": None,
+    "file": None,
+    "stop_event": None,
+    "ready_event": None,
+    "errors": None
+}
+MAX_MIC_DURATION = 60 * 60  # 60 Minutes
+
+# Load ffmpeg in /bin/ffmpeg.exe - used for /mic
+if getattr(sys, "frozen", False):
+    FFMPEG_PATH = Path(sys._MEIPASS) / "bin" / "ffmpeg.exe"
+else:
+    FFMPEG_PATH = Path(__file__).parent / "bin" / "ffmpeg.exe"
 
 #### ----- Security Mechanism ----- ####
 def is_authorized(update: Update) -> bool:
