@@ -49,10 +49,14 @@ from datetime import datetime
 # for webcam
 import cv2
 
+# for multithreading
+import threading
+import asyncio
+import queue
+
 # for Audio (mic)
 import pyaudio
 import wave
-import threading
 from pydub import AudioSegment
 
 #### ----- Load CONSTANTS from .env ----- ####
