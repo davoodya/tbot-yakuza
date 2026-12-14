@@ -1,6 +1,5 @@
 #### ----- Imports ----- ####
 import time
-from datetime import datetime
 
 # For Security & Dotenv
 from dotenv import load_dotenv
@@ -35,9 +34,6 @@ from PIL import Image
 import pathlib # For path Handling
 from pathlib import Path
 
-# for webcam
-import cv2
-
 # For Wallpaper(Windows API)
 import ctypes
 from ctypes import wintypes
@@ -49,6 +45,15 @@ import platform # for os command and sysinfo
 #for sysinfo
 import psutil
 from datetime import datetime
+
+# for webcam
+import cv2
+
+# for Audio (mic)
+import pyaudio
+import wave
+import threading
+from pydub import AudioSegment
 
 #### ----- Load CONSTANTS from .env ----- ####
 load_dotenv()
@@ -80,6 +85,9 @@ MAX_MESSAGE_LENGTH = 4000
 
 # Temp Folder for Some Operations (webcam, zip, screenrecord,...)
 TEMP_FOLDER = Path("temp_files")
+
+# Recording Status
+mic_recording = {"active": False, "thread": None, "frames": [], "file": None, "stop_event": None}
 
 #### ----- Security Mechanism ----- ####
 def is_authorized(update: Update) -> bool:
@@ -814,6 +822,117 @@ async def webcam_v1(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cap.release()
 
 
+# ==================== MICROPHONE ====================
+# /mic on => Start microphone Recording
+# /mic off => Stop microphone Recording
+def _mic_record_worker(stop_event: threading.Event, frames_list: list):
+    CHUNK = 1024
+    FORMAT = pyaudio.paInt16
+    CHANNELS = 1
+    RATE = 44100
+
+    p = pyaudio.PyAudio()
+    stream = p.open(
+        format=FORMAT,
+        channels=CHANNELS,
+        rate=RATE,
+        input=True,
+        frames_per_buffer=CHUNK
+    )
+
+    try:
+        while not stop_event.is_set():
+            data = stream.read(CHUNK, exception_on_overflow=False)
+            frames_list.append(data)
+    finally:
+        stream.stop_stream()
+        stream.close()
+        p.terminate()
+
+async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_authorized(update):
+        await update.message.reply_text("⛔ You don't not Access to this Bot.")
+        return
+
+    # Create temp directory if not exist
+    TEMP_FOLDER.mkdir(exist_ok=True)
+
+    # Check on or off entered front of /mic
+    if not context.args or context.args[0].lower() not in ("on", "off"):
+        return await update.message.reply_text("Usage: /mic on | /mic off")
+
+    action = context.args[0].lower()
+
+    # Start Voice Recording
+    if action == "on":
+        if mic_recording["active"]:
+            return await update.message.reply_text("Microphone is already recording.")
+
+        frames = []
+        stop_event = threading.Event()
+        t = threading.Thread(target=_mic_record_worker, args=(stop_event, frames), daemon=True)
+        t.start()
+
+        mic_recording.update({"active": True, "thread": t, "frames": frames, "stop_event": stop_event})
+        await update.message.reply_text("<b>Microphone recording started</b>.\nUse <code>/mic off</code> to stop."
+                                        , parse_mode="HTML")
+
+    else:
+        if not mic_recording["active"]:
+            return await update.message.reply_text("No active microphone recording.")
+
+        # Stop Recording
+        mic_recording["stop_event"].set()
+        mic_recording["thread"].join()
+        mic_recording["active"] = False
+        frames = mic_recording["frames"]
+
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        wav_filename = TEMP_FOLDER / f"mic_{timestamp}.wav"
+        mp3_filename = TEMP_FOLDER / f"mic_{timestamp}.mp3"
+
+        try:
+            # Save WAV File
+            with wave.open(str(wav_filename), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(b"".join(frames))
+
+            # Convert WAV to MP3
+            audio = AudioSegment.from_wav(str(wav_filename))
+            audio.export(
+                str(mp3_filename),
+                format="mp3",
+                bitrate="64k"
+            )
+
+            # Send Voice to Telegram
+            await context.bot.send_chat_action(
+                update.effective_chat.id,
+                ChatAction.UPLOAD_VOICE
+            )
+
+            with open(mp3_filename, "rb") as f:
+                await update.message.reply_voice(
+                    voice=f,
+                    caption="Microphone recording"
+                )
+
+
+        except Exception as e:
+            await update.message.reply_text(
+                f"Error: {html.escape(str(e))}"
+            )
+
+        finally:
+            # Delete Temporary Files
+            wav_filename.unlink(missing_ok=True)
+            mp3_filename.unlink(missing_ok=True)
+            if TEMP_FOLDER.exists() and not any(TEMP_FOLDER.iterdir()):
+                TEMP_FOLDER.rmdir()
+
+
 # =============== Helper Functions for sysinfo & netinfo ================
 def _bytes_to_gb(bytes_val: int) -> float:
     """Convert bytes to gigabytes with two decimal places."""
@@ -976,6 +1095,7 @@ def main():
     application.add_handler(CommandHandler("wallpaper", wallpaper))
     application.add_handler(CommandHandler("webcam", webcam))
     application.add_handler(CommandHandler("webcam2", webcam_v1))
+    application.add_handler(CommandHandler("mic", mic))
     application.add_handler(CommandHandler("sysinfo", sysinfo_command))
     application.add_handler(CommandHandler("netinfo", netinfo_command))
 
