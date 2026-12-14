@@ -53,6 +53,7 @@ import cv2
 import threading
 import asyncio
 import queue
+import sys
 
 # for Audio (mic)
 import pyaudio
@@ -844,7 +845,8 @@ async def webcam_v1(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # /mic on => Start microphone Recording
 # /mic off => Stop microphone Recording
 
-def _mic_record_worker(stop_event: threading.Event, ready_event: threading.Event, error_queue: queue.Queue, filename: Path, max_duration: int, ffmpeg_path):
+def _mic_record_worker(stop_event: threading.Event, ready_event: threading.Event, error_queue: queue.Queue,
+                       filename: Path, max_duration: int, ffmpeg_path, loop, bot, chat_id):
     CHUNK = 1024
     FORMAT = pyaudio.paInt16
     CHANNELS = 1
@@ -904,6 +906,17 @@ def _mic_record_worker(stop_event: threading.Event, ready_event: threading.Event
             )
             process.stdin.write(data)
 
+        # Send 'use /mic off' on 60 minute recording
+        if not stop_event.is_set():
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(
+                    bot.send_message(
+                        chat_id=chat_id,
+                        text="60-minute limit reached. Use '/mic off' to receive your recording."
+                    )
+                )
+            )
+
     except Exception as e:
         error_queue.put(str(e))
 
@@ -955,19 +968,22 @@ async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # START RECORDING
     if action == "on":
 
+        # Check other activa recording enable or not
         if mic_recording["active"]:
-            return await update.message.reply_text(
-                "Microphone is already recording."
-            )
+            return await update.message.reply_text("Microphone is already recording.")
 
-        filename = TEMP_FOLDER / (
-            f"mic_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.ogg"
-        )
+        # Create uique temp file name
+        filename = TEMP_FOLDER / (f"mic_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.ogg")
 
         stop_event = threading.Event()
         ready_event = threading.Event()
         error_queue = queue.Queue()
 
+        # Variables for Send `/mic off` message on 60 minute
+        loop = asyncio.get_running_loop()
+        chat_id = update.effective_chat.id
+
+        # Create Thread
         t = threading.Thread(
             target=_mic_record_worker,
             args=(
@@ -1076,21 +1092,13 @@ async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 raise RuntimeError("Recording file was not created.")
 
             # Send Status to Telegram
-            await context.bot.send_chat_action(
-                update.effective_chat.id,
-                ChatAction.UPLOAD_VOICE
-            )
+            await context.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_VOICE)
 
             with open(filename, "rb") as f:
-                await update.message.reply_voice(
-                    voice=f,
-                    caption="Microphone recording"
-                )
+                await update.message.reply_voice(voice=f, caption="Microphone recording")
 
         except Exception as e:
-            await update.message.reply_text(
-                f"Error: {html.escape(str(e))}"
-            )
+            await update.message.reply_text(f"Error: {html.escape(str(e))}")
 
         finally:
             # Delete Temporary Recording File
