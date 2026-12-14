@@ -844,113 +844,276 @@ async def webcam_v1(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==================== MICROPHONE ====================
 # /mic on => Start microphone Recording
 # /mic off => Stop microphone Recording
-def _mic_record_worker(stop_event: threading.Event, frames_list: list):
+def _mic_record_worker(stop_event: threading.Event, ready_event: threading.Event, error_queue: queue.Queue,
+                       filename: Path, max_duration: int, ffmpeg_path, loop, bot, chat_id):
     CHUNK = 1024
     FORMAT = pyaudio.paInt16
     CHANNELS = 1
     RATE = 44100
 
-    audio_engine = pyaudio.PyAudio()
-    stream = audio_engine.open(
-        format=FORMAT,
-        channels=CHANNELS,
-        rate=RATE,
-        input=True,
-        frames_per_buffer=CHUNK
-    )
+    p = None
+    stream = None
+    process = None
 
     try:
-        while not stop_event.is_set():
-            data = stream.read(CHUNK, exception_on_overflow=False)
-            frames_list.append(data)
+        # Open Microphone
+        p = pyaudio.PyAudio()
+        stream = p.open(
+            format=FORMAT,
+            channels=CHANNELS,
+            rate=RATE,
+            input=True,
+            frames_per_buffer=CHUNK
+        )
+
+        # Start FFmpeg with Opus Encoder
+        process = subprocess.Popen(
+            [
+                str(ffmpeg_path),
+                "-y",
+                "-loglevel", "error",
+                "-f", "s16le",
+                "-ar", str(RATE),
+                "-ac", str(CHANNELS),
+                "-i", "pipe:0",
+                "-c:a", "libopus",
+                "-b:a", "32k",
+                "-vbr", "on",
+                "-application", "voip",
+                "-f", "ogg",
+                str(filename)
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            bufsize=0
+        )
+
+        # Notify Main Thread that Recording is Ready
+        ready_event.set()
+
+        start_time = time.monotonic()
+
+        # Record and Write Audio Directly to FFmpeg
+        while (
+            not stop_event.is_set()
+            and time.monotonic() - start_time < max_duration
+        ):
+            data = stream.read(
+                CHUNK,
+                exception_on_overflow=False
+            )
+            process.stdin.write(data)
+
+        # Send 'use /mic off' on 60 minute recording
+        if not stop_event.is_set():
+            loop.call_soon_threadsafe(
+                lambda: asyncio.create_task(
+                    bot.send_message(
+                        chat_id=chat_id,
+                        text="60-minute limit reached. Use '/mic off' to receive your recording."
+                    )
+                )
+            )
+
+    except Exception as e:
+        error_queue.put(str(e))
+
     finally:
-        stream.stop_stream()
-        stream.close()
-        audio_engine.terminate()
+        # Release Microphone
+        if stream is not None:
+            try:
+                stream.stop_stream()
+                stream.close()
+            except Exception:
+                pass
+
+        if p is not None:
+            p.terminate()
+
+        # Finalize OGG/OPUS File
+        if process is not None:
+            try:
+                if process.stdin and not process.stdin.closed:
+                    process.stdin.close()
+                return_code = process.wait()
+                if return_code != 0:
+                    error_queue.put("FFmpeg failed to encode the audio.")
+
+            except Exception as e:
+                error_queue.put(str(e))
+
+        # Ensure Main Thread is Notified
+        ready_event.set()
 
 async def mic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_authorized(update):
-        await update.message.reply_text("⛔ You don't not Access to this Bot.")
-        return
+        return await update.message.reply_text(
+            "You don't have access to this Bot."
+        )
 
-    # Create temp directory if not exist
-    TEMP_FOLDER.mkdir(exist_ok=True)
+    # Create Temporary Directory
+    TEMP_FOLDER.mkdir(parents=True, exist_ok=True)
 
-    # Check on or off entered front of /mic
+    # Validate Command Arguments
     if not context.args or context.args[0].lower() not in ("on", "off"):
-        return await update.message.reply_text("Usage: <code>/mic on</code> | <code>/mic off</code>", parse_mode="HTML")
-    # store on or off in action
+        return await update.message.reply_text(
+            "Usage: /mic on | /mic off"
+        )
+
     action = context.args[0].lower()
 
-    # Start Voice Recording
+    # START RECORDING
     if action == "on":
+
+        # Check other activa recording enable or not
         if mic_recording["active"]:
             return await update.message.reply_text("Microphone is already recording.")
 
-        frames = []
+        # Create uique temp file name
+        filename = TEMP_FOLDER / (f"mic_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.ogg")
+
         stop_event = threading.Event()
-        t = threading.Thread(target=_mic_record_worker, args=(stop_event, frames), daemon=True)
+        ready_event = threading.Event()
+        error_queue = queue.Queue()
+
+        # Variables for Send `/mic off` message on 60 minute
+        loop = asyncio.get_running_loop()
+        chat_id = update.effective_chat.id
+
+        # Create Thread
+        t = threading.Thread(
+            target=_mic_record_worker,
+            args=(
+                stop_event,
+                ready_event,
+                error_queue,
+                filename,
+                MAX_MIC_DURATION,
+                FFMPEG_PATH
+            ),
+            daemon=True
+        )
+
+        # Store Recording State
+        mic_recording.update({
+            "active": False,
+            "thread": t,
+            "file": filename,
+            "stop_event": stop_event,
+            "ready_event": ready_event,
+            "errors": error_queue
+        })
+
         t.start()
 
-        mic_recording.update({"active": True, "thread": t, "frames": frames, "stop_event": stop_event})
-        await update.message.reply_text("<b>Microphone recording started</b>.\nUse <code>/mic off</code> to stop."
-                                        , parse_mode="HTML")
+        # Wait for Microphone and FFmpeg Initialization
+        await asyncio.to_thread(ready_event.wait, 10)
 
+        if not ready_event.is_set():
+            stop_event.set()
+            await asyncio.to_thread(t.join)
+
+            filename.unlink(missing_ok=True)
+
+            mic_recording.update({
+                "active": False,
+                "thread": None,
+                "file": None,
+                "stop_event": None,
+                "ready_event": None,
+                "errors": None
+            })
+
+            return await update.message.reply_text(
+                "Error: Microphone initialization timed out."
+            )
+
+        # Check Worker Errors
+        try:
+            error = error_queue.get_nowait()
+        except queue.Empty:
+            error = None
+
+        if error:
+            filename.unlink(missing_ok=True)
+
+            mic_recording.update({
+                "active": False,
+                "thread": None,
+                "file": None,
+                "stop_event": None,
+                "ready_event": None,
+                "errors": None
+            })
+
+            return await update.message.reply_text(
+                f"Error: {html.escape(error)}"
+            )
+
+        mic_recording["active"] = True
+
+        await update.message.reply_text(
+            "<b>Microphone recording started.</b>\n"
+            "Use <code>/mic off</code> to stop.",
+            parse_mode="HTML"
+        )
+
+    # STOP RECORDING
     else:
         if not mic_recording["active"]:
-            return await update.message.reply_text("No active microphone recording.")
+            return await update.message.reply_text(
+                "No active microphone recording."
+            )
+
+        # Get Recording State
+        thread = mic_recording["thread"]
+        filename = mic_recording["file"]
+        stop_event = mic_recording["stop_event"]
+        error_queue = mic_recording["errors"]
 
         # Stop Recording
-        mic_recording["stop_event"].set()
-        mic_recording["thread"].join()
-        mic_recording["active"] = False
-        frames = mic_recording["frames"]
-
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        wav_filename = TEMP_FOLDER / f"mic_{timestamp}.wav"
-        mp3_filename = TEMP_FOLDER / f"mic_{timestamp}.mp3"
+        stop_event.set()
+        await asyncio.to_thread(thread.join)
 
         try:
-            # Save WAV File
-            with wave.open(str(wav_filename), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(44100)
-                wf.writeframes(b"".join(frames))
+            # Check Worker Errors
+            try:
+                error = error_queue.get_nowait()
+            except queue.Empty:
+                error = None
 
-            # Convert WAV to MP3
-            audio = AudioSegment.from_wav(str(wav_filename))
-            audio.export(
-                str(mp3_filename),
-                format="mp3",
-                bitrate="64k"
-            )
+            if error:
+                raise RuntimeError(error)
 
-            # Send Voice to Telegram
-            await context.bot.send_chat_action(
-                update.effective_chat.id,
-                ChatAction.UPLOAD_VOICE
-            )
+            if not filename.exists() or filename.stat().st_size == 0:
+                raise RuntimeError("Recording file was not created.")
 
-            with open(mp3_filename, "rb") as f:
-                await update.message.reply_voice(
-                    voice=f,
-                    caption="Microphone recording"
-                )
+            # Send Status to Telegram
+            await context.bot.send_chat_action(update.effective_chat.id, ChatAction.UPLOAD_VOICE)
 
+            with open(filename, "rb") as f:
+                await update.message.reply_voice(voice=f, caption="Microphone recording")
 
         except Exception as e:
-            await update.message.reply_text(
-                f"Error: {html.escape(str(e))}"
-            )
+            await update.message.reply_text(f"Error: {html.escape(str(e))}")
 
         finally:
-            # Delete Temporary Files
-            wav_filename.unlink(missing_ok=True)
-            mp3_filename.unlink(missing_ok=True)
+            # Delete Temporary Recording File
+            filename.unlink(missing_ok=True)
+
             if TEMP_FOLDER.exists() and not any(TEMP_FOLDER.iterdir()):
                 TEMP_FOLDER.rmdir()
 
+            # Reset Recording State
+            mic_recording.update({
+                "active": False,
+                "thread": None,
+                "file": None,
+                "stop_event": None,
+                "ready_event": None,
+                "errors": None
+            })
 
 # =============== Helper Functions for sysinfo & netinfo ================
 def _bytes_to_gb(bytes_val: int) -> float:
